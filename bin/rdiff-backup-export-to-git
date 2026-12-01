@@ -1,0 +1,494 @@
+#!/usr/bin/env ruby
+
+require "etc"
+require "fileutils"
+require "open3"
+require "optparse"
+require "pathname"
+require "set"
+require "shellwords"
+require "time"
+require "tmpdir"
+require "yaml"
+
+KEEP_FILE_NAME = ".keep-rdiff-backup-export-to-git"
+ESCAPE_SUFFIX = ".rdiff-backup-export-to-git"
+# Path components that Git refuses (".git" and "git~1" in any case), the
+# file that keeps empty directories, and their escaped names. A matching
+# component gets one more ESCAPE_SUFFIX, so removing one restores it.
+ESCAPE_PATTERN = /\A(?:\.git|git~\d+|#{Regexp.escape(KEEP_FILE_NAME)})(?:#{Regexp.escape(ESCAPE_SUFFIX)})*\z/i
+TRAILER_KEY = "Rdiff-Backup-Increment"
+C_ESCAPES = {
+  "\a" => "\\a",
+  "\b" => "\\b",
+  "\t" => "\\t",
+  "\n" => "\\n",
+  "\v" => "\\v",
+  "\f" => "\\f",
+  "\r" => "\\r",
+  '"' => '\\"',
+  "\\" => "\\\\",
+}.freeze
+FILE_TYPE_CHARS = {
+  0o140000 => "s",
+  0o120000 => "l",
+  0o100000 => "-",
+  0o060000 => "b",
+  0o040000 => "d",
+  0o020000 => "c",
+  0o010000 => "p",
+}.freeze
+
+Increment = Data.define(:time) do
+  def to_s
+    Time.at(time).iso8601
+  end
+end
+
+# path is relative to the restored directory, "." for the directory itself.
+Entry = Data.define(:path, :stat) do
+  def metadata
+    [stat.mode, stat.uid, stat.gid]
+  end
+
+  def metadata_line
+    "#{format_mode(stat.mode)} #{user_name(stat.uid)}:#{group_name(stat.gid)} " \
+      "#{stat.uid}:#{stat.gid} #{quote_path(path)}"
+  end
+end
+
+def usage_error(parser, message = nil)
+  warn("#{File.basename(Process.argv0)}: #{message}") if message
+  warn(parser.help)
+  exit(1)
+end
+
+def error(message)
+  abort("#{File.basename(Process.argv0)}: #{message}")
+end
+
+def pluralize(count, word)
+  "#{count} #{word}#{"s" if count != 1}"
+end
+
+def format_duration(sec)
+  sec = sec.round
+  return "#{sec}s" if sec < 60
+  return format("%dm%02ds", sec / 60, sec % 60) if sec < 3600
+
+  format("%dh%02dm", sec / 3600, sec % 3600 / 60)
+end
+
+def monotonic_now
+  Process.clock_gettime(Process::CLOCK_MONOTONIC)
+end
+
+def git(git_repository_path, *args, env: {}, stdin_data: "", allow_failure: false)
+  command = %W[git -C #{git_repository_path}] + args
+  stdout, stderr, status = Open3.capture3(env, *command, stdin_data:, binmode: true)
+  return nil if allow_failure && !status.success?
+  error("failed: #{command.shelljoin}\n#{stderr}") if !status.success?
+
+  stdout
+end
+
+def list_increments(repository_path)
+  command = %W[rdiff-backup --parsable-output list increments #{repository_path}]
+  stdout, stderr, status = Open3.capture3(*command)
+  error("failed: #{command.join(" ")}\n#{stderr}") if !status.success?
+
+  parse_increments(stdout).map { |time| Increment.new(time:) }.sort_by(&:time)
+end
+
+# Parses YAML of API version 201 or later, or "<time> <type>" lines of
+# API version 200.
+def parse_increments(output)
+  entries = YAML.safe_load(output)
+  return entries.map { |entry| Integer(entry.fetch("time")) } if entries.is_a?(Array)
+
+  output.each_line.map { |line| Integer(line.split.first, 10) }
+end
+
+def parse_term(term)
+  return Integer(term, 10) if /\A\d+\z/.match?(term)
+
+  s = term.sub(/\Aincrements\.(.+)\.dir\z/, '\1')
+  Time.parse(s).to_i
+rescue ArgumentError
+  error("invalid increment: #{term}")
+end
+
+# Returns the index of the newest increment at or before the time of term.
+def resolve_term(increments, term)
+  time = parse_term(term)
+  index = increments.rindex { |increment| increment.time <= time }
+  error("no increment at or before #{term}") if !index
+
+  index
+end
+
+def parse_author(s_author)
+  match = /\A(?<name>[^<>]*?)\s*<(?<email>[^<>]*)>\z/.match(s_author)
+  return nil if !match || match[:name].empty?
+
+  {"GIT_AUTHOR_NAME" => match[:name], "GIT_AUTHOR_EMAIL" => match[:email]}
+end
+
+# Quotes a path like core.quotePath of Git if it contains control
+# characters, double quotes or backslashes. Non-ASCII bytes are kept.
+def quote_path(path)
+  s = path.to_s.b
+  return s if !s.match?(/[\x00-\x1f\x7f"\\]/n)
+
+  escaped = s.gsub(/[\x00-\x1f\x7f"\\]/n) { |c| C_ESCAPES[c] || format("\\%03o", c.ord) }
+  "\"#{escaped}\""
+end
+
+def format_mode(mode)
+  type = FILE_TYPE_CHARS.fetch(mode & 0o170000, "?")
+  permissions = [6, 3, 0].map { |shift|
+    bits = (mode >> shift) & 0o7
+    "#{bits & 0o4 != 0 ? "r" : "-"}#{bits & 0o2 != 0 ? "w" : "-"}#{bits & 0o1 != 0 ? "x" : "-"}"
+  }.join
+  [[0o4000, 2, "s"], [0o2000, 5, "s"], [0o1000, 8, "t"]].each do |bit, index, char|
+    next if mode & bit == 0
+
+    permissions[index] = permissions[index] == "x" ? char : char.upcase
+  end
+  "#{type}#{permissions}"
+end
+
+def user_name(uid)
+  Etc.getpwuid(uid)&.name || uid.to_s
+rescue ArgumentError
+  uid.to_s
+end
+
+def group_name(gid)
+  Etc.getgrgid(gid)&.name || gid.to_s
+rescue ArgumentError
+  gid.to_s
+end
+
+def git_path(path)
+  path.each_filename.map { |name| ESCAPE_PATTERN.match?(name) ? "#{name}#{ESCAPE_SUFFIX}" : name }.join("/")
+end
+
+def scan(restored_path)
+  entries = []
+  walk = ->(path) do
+    stat = (restored_path / path).lstat
+    entries << Entry.new(path:, stat:)
+    next if !stat.directory?
+
+    Dir.children(restored_path / path).map(&:b).sort.each { |name| walk.(path / name) }
+  end
+  walk.(Pathname("."))
+  entries
+end
+
+def restore(repository_path, increment, restored_path, log:)
+  restore_command = %W[rdiff-backup restore --at #{increment.time} #{repository_path} #{restored_path}]
+  log.("$ #{restore_command.shelljoin}")
+  stdout_and_stderr, status = Open3.capture2e(*restore_command)
+  error("failed: #{restore_command.join(" ")}\n#{stdout_and_stderr}") if !status.success?
+
+  scan(restored_path)
+end
+
+# Restored directories may be unwritable, which prevents removing their
+# entries.
+def remove_restored(restored_path)
+  return if !restored_path.exist?
+
+  restored_path.find do |path|
+    stat = path.lstat
+    path.chmod(stat.mode | 0o700) if stat.directory?
+  end
+  FileUtils.remove_entry(restored_path)
+end
+
+def hash_objects(git_repository_path, restored_path, entries)
+  files = entries.select { |entry| entry.stat.file? }
+  stdin_data = files.map { |entry| "#{quote_path(restored_path / entry.path)}\n" }.join
+  stdout = git(git_repository_path, *%w[hash-object -w --no-filters --stdin-paths], stdin_data:)
+  hashes = files.zip(stdout.split).to_h { |entry, hash| [entry.path, hash] }
+  entries.select { |entry| entry.stat.symlink? }.each do |entry|
+    target = File.readlink(restored_path / entry.path)
+    hashes[entry.path] = git(git_repository_path, *%w[hash-object -w --stdin], stdin_data: target).chomp
+  end
+  hashes
+end
+
+def write_tree(git_repository_path, restored_path, entries, index_env)
+  hashes = hash_objects(git_repository_path, restored_path, entries)
+  index_lines = entries.filter_map do |entry|
+    next if !hashes.key?(entry.path)
+
+    mode = if entry.stat.symlink?
+             "120000"
+           elsif entry.stat.mode & 0o100 != 0
+             "100755"
+           else
+             "100644"
+           end
+    [mode, hashes[entry.path], git_path(entry.path)]
+  end
+  index_lines.concat(keep_file_lines(git_repository_path, entries, index_lines))
+
+  git(git_repository_path, *%w[read-tree --empty], env: index_env)
+  stdin_data = index_lines.map { |mode, hash, path| "#{mode} #{hash}\t#{path}\0" }.join
+  git(git_repository_path, *%w[update-index -z --index-info], env: index_env, stdin_data:)
+  git(git_repository_path, "write-tree", env: index_env).chomp
+end
+
+# Returns index lines of KEEP_FILE_NAME in the directories without any
+# committed entries.
+def keep_file_lines(git_repository_path, entries, index_lines)
+  nonempty_directories = index_lines.empty? ? Set.new : Set["."]
+  index_lines.each do |_mode, _hash, path|
+    directory = File.dirname(path)
+    while directory != "." && nonempty_directories.add?(directory)
+      directory = File.dirname(directory)
+    end
+  end
+  empty_directories = entries.select { |entry| entry.stat.directory? }
+    .map { |entry| entry.path.to_s == "." ? "." : git_path(entry.path) }
+    .reject { |path| nonempty_directories.include?(path) }
+  return [] if empty_directories.empty?
+
+  empty_hash = git(git_repository_path, *%w[hash-object -w --stdin]).chomp
+  empty_directories.map do |path|
+    ["100644", empty_hash, path == "." ? KEEP_FILE_NAME : "#{path}/#{KEEP_FILE_NAME}"]
+  end
+end
+
+def commit_message(increment, metadata_lines)
+  metadata = metadata_lines.empty? ? "" : "Metadata:\n#{metadata_lines.map { |line| "  #{line}\n" }.join}\n"
+  "rdiff-backup increment #{increment}\n\n#{metadata}#{TRAILER_KEY}: #{increment.time}\n".b
+end
+
+def last_exported_time(git_repository_path, parent)
+  return nil if !parent
+
+  format = "--format=%(trailers:key=#{TRAILER_KEY},valueonly)%x00"
+  stdout = git(git_repository_path, "log", format, parent)
+  value = stdout.split("\0").map(&:strip).find { |s| !s.empty? }
+  return nil if !value
+
+  Integer(value.lines.first, 10)
+rescue ArgumentError
+  error("invalid #{TRAILER_KEY} trailer: #{value}")
+end
+
+def prepare_git_repository(git_repository_path, log:)
+  if !git_repository_path.exist?
+    init_command = %W[git init #{git_repository_path}]
+    log.("$ #{init_command.shelljoin}")
+    stdout_and_stderr, status = Open3.capture2e(*init_command)
+    error("failed: #{init_command.join(" ")}\n#{stdout_and_stderr}") if !status.success?
+  end
+  stdout = git(git_repository_path, *%w[rev-parse --show-toplevel], allow_failure: true)
+  error("not a Git repository with a work tree: #{git_repository_path}") if !stdout
+  if File.realpath(stdout.chomp) != git_repository_path.realpath.to_s
+    error("not the top-level directory of a Git repository: #{git_repository_path}")
+  end
+end
+
+term_since = nil
+term_until = nil
+branch = nil
+author_env = {}
+allow_empty = false
+quiet = false
+parser = OptionParser.new
+parser.summary_indent = ""
+parser.summary_width = 26
+parser.banner = <<~BANNER
+  usage: #{File.basename(Process.argv0)} [--since=<term>] [--until=<term>] [--branch=<branch>]
+         [--author=<author>] [--allow-empty] [--quiet] <path> <git-repository-path>
+
+  Export the increments of the rdiff-backup repository <path> to the Git
+  repository <git-repository-path>, one commit per increment from oldest to
+  newest. Each increment is restored with `rdiff-backup restore` and committed
+  with its time as the author and committer dates.
+
+  If <git-repository-path> does not exist, it is created with `git init`. If
+  it already has commits exported by this command, only the increments newer
+  than the last exported one are added. The commits are made without touching
+  the index and the work tree of <git-repository-path>.
+
+  options:
+BANNER
+parser.on(
+  "--since=<term>",
+  "oldest increment to export",
+  "(default: oldest increment, or the one after the",
+  "last exported increment)",
+) do |v|
+  term_since = v
+end
+parser.on(
+  "--until=<term>",
+  "newest increment to export",
+  "(default: current mirror)",
+) do |v|
+  term_until = v
+end
+parser.on(
+  "--branch=<branch>",
+  "branch to commit to, created from HEAD if missing",
+  "(default: current branch of <git-repository-path>)",
+) do |v|
+  branch = v
+end
+parser.on(
+  "--author=<author>",
+  'author as "Name <email>"',
+  "(default: user.name and user.email of git config)",
+) do |v|
+  author_env = parse_author(v) || usage_error(parser, "invalid author: #{v}")
+end
+parser.on(
+  "--allow-empty",
+  "commit increments without changes as empty commits",
+  "(default: skip them)",
+) do
+  allow_empty = true
+end
+parser.on(
+  "--quiet",
+  "print nothing but errors",
+) do
+  quiet = true
+end
+parser.separator(<<~SEPARATOR)
+
+  <term> accepts seconds since the epoch, a date-time such as
+  2024-01-02T03:04:05+09:00, or an increment name such as
+  increments.2024-01-02T03:04:05+09:00.dir. It resolves to the newest
+  increment at or before the given time, like `rdiff-backup restore --at`.
+
+  Each commit message has the trailer "#{TRAILER_KEY}: <epoch>".
+  Because Git keeps only the executable bit, it also lists, under
+  "Metadata:", the type, permissions and owner of the added paths and of the
+  paths whose ones changed (all paths in the first exported commit). Run as
+  root to restore and record the owners.
+
+  Empty directories get the file #{KEEP_FILE_NAME}. Path
+  components that Git refuses, such as .git, get the suffix
+  #{ESCAPE_SUFFIX}, and so do the components that already
+  have it. Device files, FIFOs and sockets are listed but not committed.
+SEPARATOR
+begin
+  parser.parse!(ARGV)
+rescue OptionParser::ParseError => e
+  usage_error(parser, e.message)
+end
+usage_error(parser) if ARGV.length != 2
+s_repository_path, s_git_repository_path = ARGV
+repository_path = Pathname(s_repository_path)
+git_repository_path = Pathname(s_git_repository_path)
+
+$stdout.sync = true
+log = quiet ? ->(_message) {} : ->(message) { puts(message) }
+
+increments = list_increments(repository_path)
+end_index = term_until ? resolve_term(increments, term_until) : increments.length - 1
+if term_since && resolve_term(increments, term_since) > end_index
+  error("<since> #{increments[resolve_term(increments, term_since)]} is newer than <until> #{increments[end_index]}")
+end
+prepare_git_repository(git_repository_path, log:)
+if !branch
+  branch = git(git_repository_path, *%w[symbolic-ref --short -q HEAD], allow_failure: true)&.chomp
+  error("HEAD is detached: specify --branch") if !branch
+end
+git(git_repository_path, *%W[check-ref-format --branch #{branch}], allow_failure: true) ||
+  error("invalid branch name: #{branch}")
+ref = "refs/heads/#{branch}"
+ref_commit = git(git_repository_path, *%W[rev-parse -q --verify #{ref}^{commit}], allow_failure: true)&.chomp
+parent = ref_commit || git(git_repository_path, *%w[rev-parse -q --verify HEAD^{commit}], allow_failure: true)&.chomp
+last_time = last_exported_time(git_repository_path, parent)
+
+start_index = if term_since
+                index = resolve_term(increments, term_since)
+                if last_time && increments[index].time <= last_time
+                  error("#{increments[index]} is not newer than the last exported increment #{Increment.new(time: last_time)}")
+                end
+                index
+              elsif last_time
+                increments.index { |increment| increment.time > last_time }
+              else
+                0
+              end
+if !start_index || start_index > end_index
+  log.("nothing to export")
+  exit
+end
+
+warn("#{File.basename(Process.argv0)}: warning: not running as root, so the owners are not restored") if !quiet && !Process.uid.zero?
+
+tmp_path = Pathname(Dir.mktmpdir("rdiff-backup-export-to-git-"))
+begin
+  index_env = {"GIT_INDEX_FILE" => (tmp_path / "index").to_s}
+  restored_path = tmp_path / "restored"
+  previous_metadata = nil
+  last_index = last_time && increments.index { |increment| increment.time == last_time }
+  if last_index
+    log.("reading the metadata of the last exported increment #{increments[last_index]}")
+    previous_metadata = restore(repository_path, increments[last_index], restored_path, log:)
+      .to_h { |entry| [entry.path, entry.metadata] }
+    remove_restored(restored_path)
+  end
+
+  target_increments = increments[start_index..end_index]
+  log.("exporting #{pluralize(target_increments.length, "increment")}: " \
+       "#{target_increments.first} to #{target_increments.last}")
+  width = target_increments.length.to_s.length
+  started_at = monotonic_now
+  target_increments.each.with_index(1) do |increment, n|
+    prefix = format("[%0*d/%d]", width, n, target_increments.length)
+    increment_log = ->(message) { log.("#{prefix} #{message}") }
+    increment_started_at = monotonic_now
+    finish = ->(message) do
+      now = monotonic_now
+      eta = Time.now + (now - started_at) / n * (target_increments.length - n)
+      increment_log.("#{message} (#{format_duration(now - increment_started_at)}, " \
+                     "ETA #{eta.strftime("%Y-%m-%d %H:%M")})")
+    end
+
+    entries = restore(repository_path, increment, restored_path, log: increment_log)
+    tree = write_tree(git_repository_path, restored_path, entries, index_env)
+    remove_restored(restored_path)
+
+    metadata_lines = entries
+      .reject { |entry| previous_metadata && previous_metadata[entry.path] == entry.metadata }
+      .map(&:metadata_line)
+    previous_metadata = entries.to_h { |entry| [entry.path, entry.metadata] }
+    parent_tree = parent && git(git_repository_path, *%W[rev-parse #{parent}^{tree}]).chomp
+    if tree == parent_tree && metadata_lines.empty? && !allow_empty
+      finish.("skipped #{increment}: no changes")
+      next
+    end
+
+    date = "#{increment.time} #{Time.at(increment.time).strftime("%z")}"
+    env = {"GIT_AUTHOR_DATE" => date, "GIT_COMMITTER_DATE" => date, **author_env}
+    commit = git(
+      git_repository_path, "commit-tree", tree, *(parent ? ["-p", parent] : []),
+      env:, stdin_data: commit_message(increment, metadata_lines),
+    ).chomp
+    git(git_repository_path, *%W[update-ref -m #{"rdiff-backup-export-to-git: #{increment}"} #{ref} #{commit} #{ref_commit}])
+    finish.("exported #{increment} as #{commit[0, 12]}")
+    parent = commit
+    ref_commit = commit
+  end
+ensure
+  remove_restored(restored_path) if restored_path
+  FileUtils.remove_entry(tmp_path)
+end
+
+head_ref = git(git_repository_path, *%w[symbolic-ref -q HEAD], allow_failure: true)&.chomp
+if head_ref == ref
+  log.("#{branch} is checked out, but its index and work tree are not updated; to update them " \
+       "discarding local changes, run: #{%W[git -C #{git_repository_path} reset --hard].shelljoin}")
+end
