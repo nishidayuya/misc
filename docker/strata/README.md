@@ -56,10 +56,10 @@ The port listens on `127.0.0.1:8080` only. Change it with `STRATA_PORT` in `.env
 
 Downloaded models and the packs Strata prepares from them (tens of GB each) are kept in `/data/Strata-data` in the container.
 It is the volume `strata-models` by default.
-To keep them in a directory on the host, set `STRATA_MODELS_VOLUME` in `.env` to an absolute path (or one starting with `./`):
+To keep them in a directory on the host, set `STRATA_MODELS_PATH` in `.env` to an absolute path (or one starting with `./`):
 
 ```sh
-STRATA_MODELS_VOLUME=/srv/strata-models
+STRATA_MODELS_PATH=/srv/strata-models
 ```
 
 The container runs as root, so the files in the directory are owned by root.
@@ -91,7 +91,7 @@ $ docker compose up -d
 $ docker compose logs -f
 ```
 
-The first start downloads the model into `strata-models` (or `STRATA_MODELS_VOLUME`) and prepares it.
+The first start downloads the model into `strata-models` (or `STRATA_MODELS_PATH`) and prepares it.
 This takes a while; the log shows the progress.
 An interrupted download resumes on the next start.
 
@@ -149,7 +149,7 @@ $ docker compose logs -f
 ```
 
 Strata downloads the new model on its start.
-Models downloaded before stay in `strata-models` (or `STRATA_MODELS_VOLUME`), so switching back does not download them again.
+Models downloaded before stay in `strata-models` (or `STRATA_MODELS_PATH`), so switching back does not download them again.
 
 ## Watch and stop
 
@@ -161,7 +161,7 @@ $ docker compose down -v                             # stop and delete the volum
 ```
 
 `docker compose down` waits up to two minutes for Strata to unload the model.
-`docker compose down -v` does not delete a host directory set in `STRATA_MODELS_VOLUME`.
+`docker compose down -v` does not delete a host directory set in `STRATA_MODELS_PATH`.
 
 ## Update
 
