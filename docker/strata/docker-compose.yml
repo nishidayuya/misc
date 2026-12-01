@@ -1,0 +1,30 @@
+# Based on https://github.com/Niko1221/Strata/blob/v0.2.22/tools/docker/compose/docker-compose.nvidia.yml
+services:
+  strata:
+    # https://github.com/Niko1221/Strata/pkgs/container/strata
+    # cuda13 needs NVIDIA driver 580+, cuda12 needs 575+.
+    image: "${STRATA_IMAGE:-ghcr.io/niko1221/strata:0.2.22-cuda13}"
+    restart: unless-stopped
+    ports:
+      - "${STRATA_PORT:-127.0.0.1:8080}:8080"
+    environment:
+      FAMILY: "${FAMILY:-}"
+      MODEL: "${MODEL:-}"
+      CONTEXT: "${CONTEXT:-32k}"
+      PARALLEL: "${PARALLEL:-}"
+      VISION: "${VISION:-off}"
+      TUNE: "${TUNE:-skip}"
+      API_KEY: "${API_KEY:?set API_KEY in .env}"
+    volumes:
+      - strata-data:/data
+    # CDI device name. Generate the spec with
+    # `sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml`.
+    devices:
+      - nvidia.com/gpu=all
+    ulimits:
+      memlock: { soft: -1, hard: -1 }
+    shm_size: 2gb
+    stop_grace_period: 2m
+
+volumes:
+  strata-data:
