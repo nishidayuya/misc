@@ -17,6 +17,9 @@ services:
       API_KEY: "${API_KEY:?set API_KEY in .env}"
     volumes:
       - strata-data:/data
+      # Downloaded models and prepared packs (tens of GB).
+      # Set STRATA_MODELS_VOLUME to a host directory (an absolute path or one starting with ./) to keep them there.
+      - "${STRATA_MODELS_VOLUME:-strata-models}:/data/Strata-data"
     # CDI device name. Generate the spec with
     # `sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml`.
     devices:
@@ -28,3 +31,4 @@ services:
 
 volumes:
   strata-data:
+  strata-models:
