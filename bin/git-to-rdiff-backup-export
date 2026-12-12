@@ -531,6 +531,10 @@ reported_specials = Set.new
 blob_reader = BlobReader.new
 tmp_path = Pathname(Dir.mktmpdir("git-to-rdiff-backup-export-"))
 begin
+  # The paths from Git are binary, because they may not be valid UTF-8.
+  # Make tree_path binary too, so that joining them does not raise
+  # Encoding::CompatibilityError when the temporary directory has
+  # non-ASCII characters.
   tree_path = Pathname((tmp_path / "tree").to_s.b)
   target_count = until_index - start_index + 1
   log.("exporting #{pluralize(target_count, "commit")}: " \
