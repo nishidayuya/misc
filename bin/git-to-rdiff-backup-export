@@ -65,7 +65,7 @@ Node = Data.define(:type, :blob, :executable, :mtime)
 # Reads blobs with one `git cat-file --batch` process.
 class BlobReader
   def initialize
-    @stdin, @stdout, @wait_thread = Open3.popen2(*%w[git cat-file --batch])
+    @stdin, @stdout, @wait_thread = Open3.popen2("git cat-file --batch")
     @stdin.binmode
     @stdout.binmode
   end
