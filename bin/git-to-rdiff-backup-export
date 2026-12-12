@@ -1,0 +1,586 @@
+#!/usr/bin/env ruby
+
+require "fileutils"
+require "open3"
+require "optparse"
+require "pathname"
+require "set"
+require "shellwords"
+require "time"
+require "tmpdir"
+require "yaml"
+
+# The names that rdiff-backup-export-to-git gives in the Git repository.
+KEEP_FILE_NAME = ".keep-rdiff-backup-export-to-git"
+ESCAPE_SUFFIX = ".rdiff-backup-export-to-git"
+ESCAPE_PATTERN = /\A(?:\.git|git~\d+|#{Regexp.escape(KEEP_FILE_NAME)})(?:#{Regexp.escape(ESCAPE_SUFFIX)})*\z/i
+TRAILER_KEY = "Rdiff-Backup-Increment"
+C_UNESCAPES = {
+  "a" => "\a",
+  "b" => "\b",
+  "t" => "\t",
+  "n" => "\n",
+  "v" => "\v",
+  "f" => "\f",
+  "r" => "\r",
+  '"' => '"',
+  "\\" => "\\",
+}.freeze
+FILE_TYPES = {
+  "s" => 0o140000,
+  "l" => 0o120000,
+  "-" => 0o100000,
+  "b" => 0o060000,
+  "d" => 0o040000,
+  "c" => 0o020000,
+  "p" => 0o010000,
+}.freeze
+NODE_TYPES = {
+  "040000" => :directory,
+  "100644" => :file,
+  "100755" => :file,
+  "120000" => :symlink,
+}.freeze
+SPECIAL_TYPE_NAMES = {
+  0o140000 => "socket",
+  0o060000 => "block device",
+  0o020000 => "character device",
+  0o010000 => "FIFO",
+}.freeze
+NODE_TYPE_BITS = {
+  directory: 0o040000,
+  file: 0o100000,
+  symlink: 0o120000,
+}.freeze
+
+# time is the time of the increment: the committer date, or with
+# --reverse-export the time in the trailer.
+Commit = Data.define(:sha, :time, :message)
+
+Change = Data.define(:status, :mode, :blob, :git_path)
+
+# path is relative to the backed up directory, "." for the directory itself.
+Node = Data.define(:type, :blob, :executable, :mtime)
+
+# Reads blobs with one `git cat-file --batch` process.
+class BlobReader
+  def initialize
+    @stdin, @stdout, @wait_thread = Open3.popen2(*%w[git cat-file --batch])
+    @stdin.binmode
+    @stdout.binmode
+  end
+
+  def read(blob)
+    @stdin.write("#{blob}\n")
+    @stdin.flush
+    _blob, type, size = @stdout.gets.split
+    error("not a blob: #{blob}") if type != "blob"
+
+    content = @stdout.read(Integer(size, 10))
+    @stdout.read(1)
+    content
+  end
+
+  def close
+    @stdin.close
+    @wait_thread.value
+  end
+end
+
+def usage_error(parser, message = nil)
+  warn("#{File.basename(Process.argv0)}: #{message}") if message
+  warn(parser.help)
+  exit(1)
+end
+
+def error(message)
+  abort("#{File.basename(Process.argv0)}: #{message}")
+end
+
+def pluralize(count, word)
+  "#{count} #{word}#{"s" if count != 1}"
+end
+
+def format_duration(sec)
+  sec = sec.round
+  return "#{sec}s" if sec < 60
+  return format("%dm%02ds", sec / 60, sec % 60) if sec < 3600
+
+  format("%dh%02dm", sec / 3600, sec % 3600 / 60)
+end
+
+def format_time(time)
+  Time.at(time).iso8601
+end
+
+def monotonic_now
+  Process.clock_gettime(Process::CLOCK_MONOTONIC)
+end
+
+def git(*args, stdin_data: "", allow_failure: false)
+  command = ["git", *args]
+  stdout, stderr, status = Open3.capture3(*command, stdin_data:, binmode: true)
+  return nil if allow_failure && !status.success?
+  error("failed: #{command.shelljoin}\n#{stderr}") if !status.success?
+
+  stdout
+end
+
+def resolve_commit(revision)
+  git(*%W[rev-parse -q --verify #{revision}^{commit}], allow_failure: true)&.chomp ||
+    error("not a commit: #{revision}")
+end
+
+def list_increment_times(repository_path)
+  return [] if !(repository_path / "rdiff-backup-data").directory?
+
+  command = %W[rdiff-backup --parsable-output list increments #{repository_path}]
+  stdout, stderr, status = Open3.capture3(*command)
+  error("failed: #{command.shelljoin}\n#{stderr}") if !status.success?
+
+  parse_increments(stdout).sort
+end
+
+# Parses YAML of API version 201 or later, or "<time> <type>" lines of
+# API version 200.
+def parse_increments(output)
+  entries = YAML.safe_load(output)
+  return entries.map { |entry| Integer(entry.fetch("time")) } if entries.is_a?(Array)
+
+  output.each_line.map { |line| Integer(line.split.first, 10) }
+end
+
+def read_commits(shas, reverse_export)
+  format = "--format=%H%x00%ct%x00%(trailers:key=#{TRAILER_KEY},valueonly)%x00%B"
+  stdout = git(*%w[log --first-parent --reverse -z], format, shas.last)
+  fields = stdout.split("\0", -1).first(shas.length * 4)
+  fields.each_slice(4).map do |sha, s_committer_time, trailer, message|
+    time = Integer(s_committer_time, 10)
+    if reverse_export
+      value = trailer.lines.map(&:strip).find { |s| !s.empty? }
+      begin
+        time = Integer(value, 10) if value
+      rescue ArgumentError
+        error("#{sha}: invalid #{TRAILER_KEY} trailer: #{value}")
+      end
+    end
+    Commit.new(sha:, time:, message:)
+  end
+end
+
+# Returns the changes of each commit from the previous one, by the SHA of
+# the commit.
+def read_changes(shas)
+  stdin_data = shas.each_with_index.map { |sha, i| i.zero? ? "#{sha}\n" : "#{sha} #{shas[i - 1]}\n" }.join
+  stdout = git(*%w[diff-tree --stdin --root -r -t --no-renames -z], stdin_data:)
+  changes = Hash.new { |hash, sha| hash[sha] = [] }
+  tokens = stdout.split("\0")
+  sha = nil
+  until tokens.empty?
+    token = tokens.shift
+    if !token.start_with?(":")
+      sha = token
+      next
+    end
+
+    _old_mode, mode, _old_blob, blob, status = token.delete_prefix(":").split
+    changes[sha] << Change.new(status: status[0], mode:, blob:, git_path: tokens.shift)
+  end
+  changes
+end
+
+# Returns the times of the increments, each after the previous one.
+def increment_times(commits)
+  times = []
+  commits.each do |commit|
+    times << (times.empty? || commit.time > times.last ? commit.time : times.last + 1)
+  end
+  times
+end
+
+def unescape_name(name)
+  original = name.delete_suffix(ESCAPE_SUFFIX)
+  return name if original == name || !ESCAPE_PATTERN.match?(original)
+
+  original
+end
+
+# Returns the path in the backup of git_path, or nil if git_path is a
+# file only to keep an empty directory.
+def backup_path(git_path, reverse_export)
+  return git_path if !reverse_export
+
+  names = git_path.split("/")
+  return nil if names.last == KEEP_FILE_NAME
+
+  names.map { |name| unescape_name(name) }.join("/")
+end
+
+def parent_path(path)
+  File.dirname(path)
+end
+
+# Applies the changes to nodes, and returns the paths to write and to
+# remove in the backed up directory, and the paths whose attributes to set.
+def apply_changes(nodes, changes, time, reverse_export, log:)
+  removed = []
+  written = []
+  touched = Set.new
+  deletions, modifications = changes.partition { |change| change.status == "D" }
+  deletions.each do |change|
+    path = backup_path(change.git_path, reverse_export)
+    next if !path || !nodes.delete(path)
+
+    removed << path
+    parent = parent_path(path)
+    next if !nodes.key?(parent)
+
+    nodes[parent] = nodes[parent].with(mtime: time)
+    touched << parent
+  end
+  modifications.each do |change|
+    path = backup_path(change.git_path, reverse_export)
+    next if !path
+
+    type = NODE_TYPES[change.mode]
+    if !type
+      log.("warning: skipped #{path}: unsupported mode #{change.mode}")
+      next
+    end
+    old_node = nodes[path]
+    next if old_node&.type == :directory && type == :directory
+
+    content_changed = !old_node || old_node.type != type || old_node.blob != change.blob
+    nodes[path] = Node.new(
+      type:, blob: change.blob, executable: change.mode == "100755",
+      mtime: content_changed ? time : old_node.mtime,
+    )
+    written << path if content_changed
+    touched << path
+    touched << parent_path(path)
+    next if old_node
+
+    parent = parent_path(path)
+    nodes[parent] = nodes[parent].with(mtime: time)
+  end
+  touched.merge(removed.map { |path| parent_path(path) })
+  [removed, written, touched]
+end
+
+# Unquotes a path quoted by rdiff-backup-export-to-git like core.quotePath
+# of Git.
+def unquote_path(s)
+  return s if !s.start_with?('"')
+
+  s[1...-1].gsub(/\\(?:([0-7]{3})|(.))/nm) do
+    octal, char = Regexp.last_match.captures
+    octal ? octal.to_i(8).chr : C_UNESCAPES.fetch(char)
+  end
+end
+
+def parse_mode(s_mode)
+  type = FILE_TYPES[s_mode[0]]
+  return nil if !type || s_mode.length != 10
+
+  mode = type
+  s_mode[1, 9].each_char.with_index do |c, i|
+    mode |= 1 << (8 - i) if !"-ST".include?(c)
+  end
+  mode |= 0o4000 if "sS".include?(s_mode[3])
+  mode |= 0o2000 if "sS".include?(s_mode[6])
+  mode |= 0o1000 if "tT".include?(s_mode[9])
+  mode
+end
+
+# Returns the type, permissions and owners under "Metadata:" in the commit
+# message of rdiff-backup-export-to-git, by the path.
+def parse_metadata(commit)
+  lines = commit.message.lines.map(&:chomp)
+  start = lines.index("Metadata:")
+  return {} if !start
+
+  lines[(start + 1)..].take_while { |line| line.start_with?("  ") }.to_h do |line|
+    s_mode, _names, ids, s_path = line.strip.split(" ", 4)
+    mode = parse_mode(s_mode)
+    error("#{commit.sha}: invalid metadata: #{line}") if !mode || !s_path
+
+    uid, gid = ids.split(":").map { |s| Integer(s, 10) }
+    [unquote_path(s_path), [mode, uid, gid]]
+  rescue ArgumentError, TypeError
+    error("#{commit.sha}: invalid metadata: #{line}")
+  end
+end
+
+# Returns the permissions, the user ID and the group ID of the node, or nil
+# as the IDs to keep the owners.
+def attributes(path, node, metadata)
+  mode, uid, gid = metadata[path]
+  return [mode & 0o7777, uid, gid] if mode && mode & 0o170000 == NODE_TYPE_BITS.fetch(node.type)
+  return [0o755, nil, nil] if node.type == :directory || node.executable
+
+  [0o644, nil, nil]
+end
+
+def make_writable(path)
+  stat = path.lstat
+  path.chmod(stat.mode | 0o700) if stat.mode & 0o700 != 0o700
+end
+
+# Directories may be unwritable, which prevents removing their entries.
+def remove_tree(path)
+  path.find do |child|
+    stat = child.lstat
+    child.chmod(stat.mode | 0o700) if stat.directory?
+  end
+  FileUtils.remove_entry(path)
+end
+
+def write_node(full_path, node, blob_reader)
+  case node.type
+  when :directory
+    full_path.mkdir if !full_path.directory?
+  when :symlink
+    File.symlink(blob_reader.read(node.blob), full_path)
+  else
+    File.binwrite(full_path, blob_reader.read(node.blob))
+  end
+end
+
+# Updates the directory at tree_path to nodes.
+def update_tree(tree_path, nodes, metadata, removed:, written:, touched:, blob_reader:, chown:)
+  full_path = ->(path) { path == "." ? tree_path : tree_path / path }
+  removed.sort.reverse_each do |path|
+    next if !File.exist?(full_path.(path)) && !File.symlink?(full_path.(path))
+
+    make_writable(full_path.(parent_path(path)))
+    remove_tree(full_path.(path))
+  end
+  written.sort.each do |path|
+    node = nodes.fetch(path)
+    if File.exist?(full_path.(path)) || File.symlink?(full_path.(path))
+      next if node.type == :directory && full_path.(path).lstat.directory?
+
+      remove_tree(full_path.(path))
+    end
+    make_writable(full_path.(parent_path(path)))
+    write_node(full_path.(path), node, blob_reader)
+  end
+
+  paths = touched.select { |path| nodes.key?(path) }.sort
+  paths.each do |path|
+    node = nodes.fetch(path)
+    mode, uid, gid = attributes(path, node, metadata)
+    File.lchown(uid, gid, full_path.(path)) if chown && uid
+    File.chmod(mode, full_path.(path)) if node.type != :symlink
+  end
+  paths.each do |path|
+    mtime = Time.at(nodes.fetch(path).mtime)
+    File.lutime(mtime, mtime, full_path.(path))
+  end
+end
+
+def backup(tree_path, repository_path, time, log:)
+  backup_command = %W[rdiff-backup --current-time #{time} backup #{tree_path} #{repository_path}]
+  log.("$ #{backup_command.shelljoin}")
+  stdout_and_stderr, status = Open3.capture2e(*backup_command)
+  error("failed: #{backup_command.shelljoin}\n#{stdout_and_stderr}") if !status.success?
+end
+
+revision_since = nil
+revision_until = nil
+branch = nil
+reverse_export = false
+quiet = false
+parser = OptionParser.new
+parser.summary_indent = ""
+parser.summary_width = 26
+parser.banner = <<~BANNER
+  usage: #{File.basename(Process.argv0)} [--since=<commit>] [--until=<commit>] [--branch=<branch>]
+         [--reverse-export] [--quiet] <rdiff-backup-path>
+
+  Export the commits of the Git repository in the current directory to the
+  rdiff-backup repository <rdiff-backup-path>, one increment per commit
+  from oldest to newest, following the first parents of <branch>. Each
+  commit is backed up with `rdiff-backup --current-time` and its committer
+  date as the time of the increment.
+
+  If <rdiff-backup-path> does not exist, it is created. If it already has
+  increments, only the commits newer than the last increment are added.
+  The index and the work tree of the Git repository are left untouched.
+
+  options:
+BANNER
+parser.on(
+  "--since=<commit>",
+  "oldest commit to export",
+  "(default: first commit, or the one after the last",
+  "increment)",
+) do |v|
+  revision_since = v
+end
+parser.on(
+  "--until=<commit>",
+  "newest commit to export",
+  "(default: <branch>)",
+) do |v|
+  revision_until = v
+end
+parser.on(
+  "--branch=<branch>",
+  "branch to export",
+  "(default: current branch)",
+) do |v|
+  branch = v
+end
+parser.on(
+  "--reverse-export",
+  "restore the backup that rdiff-backup-export-to-git",
+  "exported to the Git repository",
+) do
+  reverse_export = true
+end
+parser.on(
+  "--quiet",
+  "print nothing but errors",
+) do
+  quiet = true
+end
+parser.separator(<<~SEPARATOR)
+
+  <since> and <until> must be on the first-parent history of <branch>.
+  rdiff-backup needs the time of each increment to be after the previous
+  one: a commit whose time is not gets the previous time plus one second,
+  with a warning. The files changed by a commit get its time as the
+  modification time, and so do the directories whose entries are added or
+  removed by it.
+
+  Git keeps only the executable bit: the files get the permissions 644 or
+  755, and the directories 755.
+
+  With --reverse-export, the time in the trailer "#{TRAILER_KEY}"
+  is the time of the increment, and the commits without the trailer
+  fall back to the committer date. The file #{KEEP_FILE_NAME}
+  is not backed up, and one suffix #{ESCAPE_SUFFIX} is removed
+  from the path components that it escaped, such as .git. The type,
+  permissions and owner under "Metadata:" in the commit message are
+  restored. Run as root to restore the owners. Device files, FIFOs and
+  sockets are not restored.
+SEPARATOR
+begin
+  parser.parse!(ARGV)
+rescue OptionParser::ParseError => e
+  usage_error(parser, e.message)
+end
+usage_error(parser) if ARGV.length != 1
+repository_path = Pathname(ARGV[0])
+
+$stdout.sync = true
+log = quiet ? ->(_message) {} : ->(message) { puts(message) }
+warning = quiet ? ->(_message) {} : ->(message) { warn("#{File.basename(Process.argv0)}: warning: #{message}") }
+
+git(*%w[rev-parse --git-dir], allow_failure: true) || error("not a Git repository: #{Dir.pwd}")
+if !branch
+  branch = git(*%w[symbolic-ref --short -q HEAD], allow_failure: true)&.chomp
+  error("HEAD is detached: specify --branch") if !branch
+end
+tip = git(*%W[rev-parse -q --verify refs/heads/#{branch}^{commit}], allow_failure: true)&.chomp ||
+      error("no such branch with commits: #{branch}")
+branch_shas = git(*%W[rev-list --first-parent --reverse #{tip}]).split
+until_index = branch_shas.length - 1
+if revision_until
+  until_index = branch_shas.index(resolve_commit(revision_until)) ||
+                error("not on the first-parent history of #{branch}: #{revision_until}")
+end
+shas = branch_shas[0..until_index]
+since_index = nil
+if revision_since
+  since_index = branch_shas.index(resolve_commit(revision_since)) ||
+                error("not on the first-parent history of #{branch}: #{revision_since}")
+  error("<since> #{revision_since} is newer than <until> #{revision_until}") if since_index > until_index
+end
+
+commits = read_commits(shas, reverse_export)
+error("unexpected commits from git log") if commits.map(&:sha) != shas
+times = increment_times(commits)
+last_time = list_increment_times(repository_path).last
+start_index = if since_index
+                if last_time && times[since_index] <= last_time
+                  error("#{shas[since_index][0, 12]} at #{format_time(times[since_index])} is not newer than " \
+                        "the last increment #{format_time(last_time)}")
+                end
+                since_index
+              elsif last_time
+                times.index { |time| time > last_time }
+              else
+                0
+              end
+if !start_index
+  log.("nothing to export")
+  exit
+end
+
+if reverse_export && !Process.uid.zero?
+  warning.("not running as root, so the owners are not restored")
+end
+(start_index..until_index).each do |i|
+  next if times[i] == commits[i].time
+
+  warning.("#{shas[i][0, 12]}: #{format_time(commits[i].time)} is not after the previous commit; " \
+           "using #{format_time(times[i])}")
+end
+
+changes = read_changes(shas)
+nodes = {"." => Node.new(type: :directory, blob: nil, executable: false, mtime: times.first)}
+metadata = {}
+reported_specials = Set.new
+blob_reader = BlobReader.new
+tmp_path = Pathname(Dir.mktmpdir("git-to-rdiff-backup-export-"))
+begin
+  tree_path = Pathname((tmp_path / "tree").to_s.b)
+  target_count = until_index - start_index + 1
+  log.("exporting #{pluralize(target_count, "commit")}: " \
+       "#{shas[start_index][0, 12]} (#{format_time(times[start_index])}) to " \
+       "#{shas[until_index][0, 12]} (#{format_time(times[until_index])})")
+  width = target_count.to_s.length
+  started_at = nil
+  shas.each_with_index do |sha, i|
+    removed, written, touched = apply_changes(nodes, changes[sha], times[i], reverse_export, log: warning)
+    if reverse_export
+      metadata.select! { |path, _| nodes.key?(path) }
+      parse_metadata(commits[i]).each do |path, value|
+        metadata[path] = value
+        touched << path
+        special_type_name = SPECIAL_TYPE_NAMES[value[0] & 0o170000]
+        next if !special_type_name || !reported_specials.add?(path)
+
+        warning.("#{special_type_name} not restored: #{path}")
+      end
+    end
+    next if i < start_index
+
+    n = i - start_index + 1
+    prefix = format("[%0*d/%d]", width, n, target_count)
+    commit_log = ->(message) { log.("#{prefix} #{message}") }
+    commit_started_at = monotonic_now
+    started_at ||= commit_started_at
+    if i == start_index
+      tree_path.mkdir
+      removed = []
+      written = nodes.keys - ["."]
+      touched = nodes.keys
+    end
+    update_tree(
+      tree_path, nodes, metadata,
+      removed:, written:, touched:, blob_reader:, chown: reverse_export && Process.uid.zero?,
+    )
+    backup(tree_path, repository_path, times[i], log: commit_log)
+
+    now = monotonic_now
+    eta = Time.now + (now - started_at) / n * (target_count - n)
+    commit_log.("exported #{sha[0, 12]} as #{format_time(times[i])} " \
+                "(#{format_duration(now - commit_started_at)}, ETA #{eta.strftime("%Y-%m-%d %H:%M")})")
+  end
+ensure
+  blob_reader.close
+  remove_tree(tmp_path)
+end
