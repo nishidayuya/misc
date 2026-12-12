@@ -191,11 +191,10 @@ end
 
 # Returns the times of the increments, each after the previous one.
 def increment_times(commits)
-  times = []
-  commits.each do |commit|
-    times << (times.empty? || commit.time > times.last ? commit.time : times.last + 1)
+  previous_time = nil
+  commits.map do |commit|
+    previous_time = previous_time && commit.time <= previous_time ? previous_time + 1 : commit.time
   end
-  times
 end
 
 def unescape_name(name)
