@@ -59,7 +59,8 @@ Commit = Data.define(:sha, :time, :message)
 
 Change = Data.define(:status, :mode, :blob, :git_path)
 
-# path is relative to the backed up directory, "." for the directory itself.
+# A node of the backed up directory, keyed by the Pathname relative to it,
+# "." for the directory itself.
 Node = Data.define(:type, :blob, :executable, :mtime)
 
 # Reads blobs with one `git cat-file --batch` process.
@@ -184,7 +185,7 @@ def read_changes(shas)
     end
 
     _old_mode, mode, _old_blob, blob, status = token.delete_prefix(":").split
-    changes[sha] << Change.new(status: status[0], mode:, blob:, git_path: tokens.shift)
+    changes[sha] << Change.new(status: status[0], mode:, blob:, git_path: Pathname(tokens.shift))
   end
   changes
 end
@@ -209,14 +210,10 @@ end
 def backup_path(git_path, reverse_export)
   return git_path if !reverse_export
 
-  names = git_path.split("/")
+  names = git_path.each_filename.to_a
   return nil if names.last == KEEP_FILE_NAME
 
-  names.map { |name| unescape_name(name) }.join("/")
-end
-
-def parent_path(path)
-  File.dirname(path)
+  Pathname(names.map { |name| unescape_name(name) }.join("/"))
 end
 
 # Applies the changes to nodes, and returns the paths to write and to
@@ -231,11 +228,10 @@ def apply_changes(nodes, changes, time, reverse_export, log:)
     next if !path || !nodes.delete(path)
 
     removed << path
-    parent = parent_path(path)
-    next if !nodes.key?(parent)
+    next if !nodes.key?(path.parent)
 
-    nodes[parent] = nodes[parent].with(mtime: time)
-    touched << parent
+    nodes[path.parent] = nodes[path.parent].with(mtime: time)
+    touched << path.parent
   end
   modifications.each do |change|
     path = backup_path(change.git_path, reverse_export)
@@ -256,13 +252,12 @@ def apply_changes(nodes, changes, time, reverse_export, log:)
     )
     written << path if content_changed
     touched << path
-    touched << parent_path(path)
+    touched << path.parent
     next if old_node
 
-    parent = parent_path(path)
-    nodes[parent] = nodes[parent].with(mtime: time)
+    nodes[path.parent] = nodes[path.parent].with(mtime: time)
   end
-  touched.merge(removed.map { |path| parent_path(path) })
+  touched.merge(removed.map(&:parent))
   [removed, written, touched]
 end
 
@@ -304,7 +299,7 @@ def parse_metadata(commit)
     error("#{commit.sha}: invalid metadata: #{line}") if !mode || !s_path
 
     uid, gid = ids.split(":").map { |s| Integer(s, 10) }
-    [unquote_path(s_path), [mode, uid, gid]]
+    [Pathname(unquote_path(s_path)), [mode, uid, gid]]
   rescue ArgumentError, TypeError
     error("#{commit.sha}: invalid metadata: #{line}")
   end
@@ -334,47 +329,48 @@ def remove_tree(path)
   FileUtils.remove_entry(path)
 end
 
-def write_node(full_path, node, blob_reader)
+def write_node(path, node, blob_reader)
   case node.type
   when :directory
-    full_path.mkdir if !full_path.directory?
+    path.mkdir if !path.directory?
   when :symlink
-    File.symlink(blob_reader.read(node.blob), full_path)
+    path.make_symlink(blob_reader.read(node.blob))
   else
-    File.binwrite(full_path, blob_reader.read(node.blob))
+    path.binwrite(blob_reader.read(node.blob))
   end
 end
 
 # Updates the directory at tree_path to nodes.
 def update_tree(tree_path, nodes, metadata, removed:, written:, touched:, blob_reader:, chown:)
-  full_path = ->(path) { path == "." ? tree_path : tree_path / path }
   removed.sort.reverse_each do |path|
-    next if !File.exist?(full_path.(path)) && !File.symlink?(full_path.(path))
+    full_path = tree_path / path
+    next if !full_path.exist? && !full_path.symlink?
 
-    make_writable(full_path.(parent_path(path)))
-    remove_tree(full_path.(path))
+    make_writable(full_path.parent)
+    remove_tree(full_path)
   end
   written.sort.each do |path|
     node = nodes.fetch(path)
-    if File.exist?(full_path.(path)) || File.symlink?(full_path.(path))
-      next if node.type == :directory && full_path.(path).lstat.directory?
+    full_path = tree_path / path
+    if full_path.exist? || full_path.symlink?
+      next if node.type == :directory && full_path.lstat.directory?
 
-      remove_tree(full_path.(path))
+      remove_tree(full_path)
     end
-    make_writable(full_path.(parent_path(path)))
-    write_node(full_path.(path), node, blob_reader)
+    make_writable(full_path.parent)
+    write_node(full_path, node, blob_reader)
   end
 
   paths = touched.select { |path| nodes.key?(path) }.sort
   paths.each do |path|
     node = nodes.fetch(path)
     mode, uid, gid = attributes(path, node, metadata)
-    File.lchown(uid, gid, full_path.(path)) if chown && uid
-    File.chmod(mode, full_path.(path)) if node.type != :symlink
+    (tree_path / path).lchown(uid, gid) if chown && uid
+    (tree_path / path).chmod(mode) if node.type != :symlink
   end
   paths.each do |path|
     mtime = Time.at(nodes.fetch(path).mtime)
-    File.lutime(mtime, mtime, full_path.(path))
+    (tree_path / path).lutime(mtime, mtime)
   end
 end
 
@@ -529,7 +525,7 @@ end
 end
 
 changes = read_changes(shas)
-nodes = {"." => Node.new(type: :directory, blob: nil, executable: false, mtime: times.first)}
+nodes = {Pathname(".") => Node.new(type: :directory, blob: nil, executable: false, mtime: times.first)}
 metadata = {}
 reported_specials = Set.new
 blob_reader = BlobReader.new
@@ -565,7 +561,7 @@ begin
     if i == start_index
       tree_path.mkdir
       removed = []
-      written = nodes.keys - ["."]
+      written = nodes.keys - [Pathname(".")]
       touched = nodes.keys
     end
     update_tree(
