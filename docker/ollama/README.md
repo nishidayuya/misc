@@ -110,19 +110,20 @@ The command name chooses the model:
 
 | Command | Model |
 | --- | --- |
-| `claude-local` | `gpt-oss:20b` |
+| `claude-gptoss` | `gpt-oss:20b` |
 | `claude-qwen` | `qwen3.6:27b-coding-cc-nvidia-rtx-3090` |
 | `claude-gemma` | `gemma4:26b-cc-nvidia-rtx-3090` |
+| `claude-local` | `CLAUDE_LOCAL_MODEL` (required) |
 
 Install them by making symbolic links in a directory on `PATH`:
 
 ```console
-$ ln -s "$PWD"/bin/claude-local "$PWD"/bin/claude-qwen "$PWD"/bin/claude-gemma ~/.local/bin/
+$ ln -s "$PWD"/bin/claude-gptoss "$PWD"/bin/claude-qwen "$PWD"/bin/claude-gemma ~/.local/bin/
 ```
 
 They accept the options of `claude`, and these environment variables:
 
-- `CLAUDE_LOCAL_MODEL`: the model to use instead, e.g. `CLAUDE_LOCAL_MODEL=qwen3.8:27b-cc-nvidia-rtx-3090 claude-qwen`
+- `CLAUDE_LOCAL_MODEL`: the model to use instead, e.g. `CLAUDE_LOCAL_MODEL=qwen3.8:27b-cc-nvidia-rtx-3090 claude-local`
 - `CLAUDE_LOCAL_OLLAMA_URL`: the URL of Ollama (default: `http://127.0.0.1:11434`)
 - `MCP_SEARXNG_URL`: the URL of mcp-searxng (default: `http://127.0.0.1:3000`)
 
